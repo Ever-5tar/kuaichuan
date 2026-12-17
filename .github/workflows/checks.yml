@@ -1,0 +1,26 @@
+name: 快传检查
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 检查 JavaScript 与启动脚本
+        run: |
+          node --check src/kuaichuan-web/app.js
+          node --check src/kuaichuan-web/native.js
+          bash -n '启动快传.command'
+          bash -n src/kuaichuan-web/shell/build-app.sh
+          bash -n src/legacy-tk/kuaichuan-launcher.sh
+      - name: 运行本机测试
+        run: python3 -B -m unittest discover -s tests -v
+      - name: 构建并验证应用签名
+        run: bash src/kuaichuan-web/shell/build-app.sh

@@ -1,0 +1,14 @@
+.kuaichuan/
+.kuaichuan.parts/
+__pycache__/
+*.pyc
+.DS_Store
+/build/
+/archive/
+*.app/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx

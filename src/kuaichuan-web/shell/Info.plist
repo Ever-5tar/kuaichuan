@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>快传</string>
+    <key>CFBundleDisplayName</key>
+    <string>快传</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.kuaichuan.gui</string>
+    <key>CFBundleVersion</key>
+    <string>2.0.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.0.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>kuaichuan</string>
+    <key>CFBundleIconFile</key>
+    <string>app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>快传把收到的文件保存到「下载/快传」文件夹。</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>选择接收目录时需要读取该文件夹。</string>
+</dict>
+</plist>

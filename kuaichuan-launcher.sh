@@ -1,0 +1,1 @@
+src/legacy-tk/kuaichuan-launcher.sh

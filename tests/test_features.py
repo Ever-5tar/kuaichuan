@@ -1,9 +1,7 @@
-import importlib.util
 import json
 import os
 from pathlib import Path
 import queue
-import sys
 import tempfile
 import threading
 import time
@@ -11,15 +9,7 @@ import unittest
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 
-from test_transfer import Backend, SOURCE
-
-
-def load_server():
-    spec = importlib.util.spec_from_file_location("kc_feature_server", SOURCE / "kuaichuan-server.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+from test_transfer import Backend, SOURCE, load_loopback_server as load_server
 
 
 def wait_until(predicate, timeout=8):

@@ -20,12 +20,30 @@ from urllib.error import HTTPError
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 
+def load_loopback_server():
+    spec = importlib.util.spec_from_file_location("kc_test_server", SOURCE / "kuaichuan-server.py")
+    server = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = server
+    spec.loader.exec_module(server)
+    load_engine = server.load_engine
+
+    def load_loopback_engine(path):
+        engine = load_engine(path)
+        # The integration tests use loopback even when the runner's hostname has no DNS entry.
+        engine.local_ip = lambda: "127.0.0.1"
+        return engine
+
+    server.load_engine = load_loopback_engine
+    return server
+
+
 class Backend:
     def __init__(self, home, extra_args=()):
         self.log = tempfile.TemporaryFile(mode="w+")
         self.process = subprocess.Popen(
-            [sys.executable, "-B", str(SOURCE / "kuaichuan-server.py"), "--home", str(home), *extra_args],
-            stdout=subprocess.PIPE, stderr=self.log, text=True,
+            [sys.executable, "-B", "-c", "from test_transfer import load_loopback_server; load_loopback_server().main()",
+             "--home", str(home), *extra_args],
+            cwd=Path(__file__).resolve().parent, stdout=subprocess.PIPE, stderr=self.log, text=True,
         )
         line = self.process.stdout.readline().strip()
         if not line.startswith("READY "):
@@ -208,10 +226,7 @@ class TransferTests(unittest.TestCase):
                 receiver.close()
 
     def test_resume_after_disconnect(self):
-        spec = importlib.util.spec_from_file_location("kc_test_engine", SOURCE / "kuaichuan-mac.py")
-        engine = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = engine
-        spec.loader.exec_module(engine)
+        engine = load_loopback_server().load_engine(SOURCE / "kuaichuan-mac.py")
 
         async def run(base):
             receiver = engine.Receiver(engine.Identity(base / "recv"), base / "inbox", host="127.0.0.1", port=0, log=lambda _: None)

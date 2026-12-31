@@ -147,7 +147,7 @@ from typing import Any
 # ---------------------------------------------------------------- 基础常量
 
 APP_NAME = "kuaichuan"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 PROTO_VERSION = 1
 
 #: 发现报文里的魔法字，用于过滤无关的 UDP 流量
@@ -1030,7 +1030,7 @@ def safe_name(name: str) -> str:
     """
     raw = (name or "").replace("\\", "/")
     base = raw.rsplit("/", 1)[-1]
-    base = _ILLEGAL.sub("_", base).strip().strip(".")
+    base = _ILLEGAL.sub("_", base).strip().rstrip(". ")
     if not base:
         base = f"file-{int(time.time())}"
     if os.name == "nt":
@@ -1098,6 +1098,8 @@ class ReceiveStore:
     def __init__(self, root: Path) -> None:
         self.root = Path(root).expanduser()
         self.parts = self.root / ".kuaichuan.parts"
+        self.stopped = threading.Event()
+        self._sessions_lock = threading.RLock()
         self.root.mkdir(parents=True, exist_ok=True)
         self.parts.mkdir(parents=True, exist_ok=True)
 
@@ -1139,6 +1141,10 @@ class ReceiveStore:
     def init(
         self, device_id: str, name: str, size: int, mtime_ns: int
     ) -> SessionInfo:
+        with self._sessions_lock:
+            return self._init(device_id, name, size, mtime_ns)
+
+    def _init(self, device_id: str, name: str, size: int, mtime_ns: int) -> SessionInfo:
         clean = safe_relative_name(name)
         self.destination(clean)
         if size < 0:
@@ -1150,29 +1156,16 @@ class ReceiveStore:
         part = self._part_path(upload_id)
         meta_path = self._meta_path(upload_id)
 
-        if not part.exists():
-            part.touch()  # 空文件也要立刻落地，否则 append 会认为会话不存在
-            meta_path.write_text(
-                json.dumps(
-                    {
-                        "name": clean,
-                        "size": size,
-                        "mtime_ns": mtime_ns,
-                        "device_id": device_id,
-                        "created": int(time.time()),
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            return SessionInfo(upload_id, clean, size, 0)
-
-        current = part.stat().st_size
+        # 每次恢复都从本次请求重建说明，避免异常退出后只剩分块。
+        current = part.stat().st_size if part.exists() else 0
         if current > size:
-            # 对端文件变小了（同名同 mtime 但内容被替换），整个作废重来
-            part.unlink(missing_ok=True)
-            meta_path.unlink(missing_ok=True)
-            return self.init(device_id, name, size, mtime_ns)
+            part.unlink()
+            current = 0
+        Identity._save_json(meta_path, {
+            "name": clean, "size": size, "mtime_ns": mtime_ns,
+            "device_id": device_id, "created": int(time.time()),
+        })
+        part.touch(exist_ok=True)
 
         # 把可能存在的半块截掉，让偏移回到块边界
         aligned = current - (current % CHUNK_SIZE)
@@ -1205,17 +1198,18 @@ class ReceiveStore:
         if not part.exists():
             raise HttpError(404, "session_not_found", upload_id=upload_id)
 
-        meta = {}
+        meta = Identity._load_json(meta_path, {})
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-
-        name = safe_relative_name(meta.get("name") or f"upload-{upload_id}")
-        expected_size = int(meta.get("size", -1))
+            name = safe_relative_name(meta["name"])
+            expected_size = int(meta["size"])
+            expected_id = self.make_upload_id(meta["device_id"], name, expected_size, int(meta["mtime_ns"]))
+        except (KeyError, TypeError, ValueError):
+            raise HttpError(409, "invalid_session_metadata")
+        if expected_id != upload_id or expected_size < 0:
+            raise HttpError(409, "invalid_session_metadata")
         actual_size = part.stat().st_size
 
-        if expected_size >= 0 and actual_size != expected_size:
+        if actual_size != expected_size:
             raise HttpError(
                 422,
                 "size_mismatch",
@@ -1247,7 +1241,9 @@ class ReceiveStore:
             except FileExistsError:
                 continue
         try:
-            shutil.move(str(part), str(target))
+            if self.stopped.is_set():
+                raise HttpError(503, "receiver_stopped")
+            os.replace(part, target)
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -1299,15 +1295,22 @@ class ReceiveStore:
         return out
 
     def purge_stale(self, max_age: float = STALE_PART_SECONDS) -> int:
-        now = time.time()
+        cutoff = time.time() - max_age
         removed = 0
-        for path in list(self.parts.glob("*.part")) + list(self.parts.glob("*.json")):
-            try:
-                if now - path.stat().st_mtime > max_age:
-                    path.unlink(missing_ok=True)
-                    removed += 1
-            except OSError:
-                continue
+        with self._sessions_lock:
+            ids = {p.stem for p in self.parts.iterdir()
+                   if p.suffix in (".part", ".json") and re.fullmatch(r"[0-9a-f]{20}", p.stem)}
+            for uid in ids:
+                files = [self._part_path(uid), self._meta_path(uid)]
+                try:
+                    if any(p.exists() and p.stat().st_mtime >= cutoff for p in files):
+                        continue
+                    for path in files:
+                        if path.exists():
+                            path.unlink()
+                            removed += 1
+                except OSError:
+                    continue
         return removed
 
 
@@ -1495,6 +1498,14 @@ class PrefixHasher:
 
 # ---------------------------------------------------------------- 单文件上传
 
+class SourceChanged(Exception):
+    """源文件变化后不能沿用已发送的分块。"""
+
+
+def source_version(stat):
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 class Reporter:
     """进度回调的空实现，调用方可按需覆盖。"""
 
@@ -1511,6 +1522,7 @@ async def upload_file(
     verify: bool = True,
     reporter: Reporter | None = None,
     max_attempts: int = 4,
+    transfer_id: str | None = None,
 ) -> dict[str, Any]:
     """把单个文件传到对端。
 
@@ -1521,6 +1533,17 @@ async def upload_file(
     size = stat.st_size
     mtime_ns = stat.st_mtime_ns
     name = remote_name or path.name
+
+    transfer_id = transfer_id or secrets.token_hex(16)
+
+    def check_source(fh=None):
+        try:
+            if (source_version(path.stat()) == source_version(stat)
+                    and (fh is None or source_version(os.fstat(fh.fileno())) == source_version(stat))):
+                return
+        except OSError:
+            pass
+        raise SourceChanged("源文件在传输期间已改变，请保存后重试")
 
     hasher = PrefixHasher(path)
     attempt = 0
@@ -1533,9 +1556,13 @@ async def upload_file(
             init = await conn.call_ok(
                 "POST",
                 "/api/upload/init",
-                {"name": name, "size": size, "mtime_ns": mtime_ns},
+                {"name": name, "size": size, "mtime_ns": mtime_ns, "transfer_id": transfer_id},
             )
+            if init.get("completed"):
+                reporter.finished(init["completed"])
+                return init["completed"]
             upload_id = init["upload_id"]
+            check_source()
             chunk_size = int(init.get("chunk_size") or CHUNK_SIZE)
             offset = int(init.get("offset") or 0)
 
@@ -1543,12 +1570,13 @@ async def upload_file(
             reporter.begin(size, offset)
 
             with path.open("rb") as fh:
+                check_source(fh)
                 fh.seek(offset)
                 pos = offset
                 while pos < size:
                     block = fh.read(min(chunk_size, size - pos))
                     if not block:
-                        raise IOError("文件在传输过程中变短了")
+                        raise SourceChanged("源文件在传输期间变短，请保存后重试")
                     try:
                         resp = await conn.call_ok(
                             "POST",
@@ -1574,6 +1602,7 @@ async def upload_file(
                         await asyncio.to_thread(hasher.seek, pos)
                     reporter.advance(max(sent, 0))
                     total_sent += max(sent, 0)
+                check_source(fh)
 
             result = await conn.call_ok(
                 "POST",
@@ -1587,6 +1616,12 @@ async def upload_file(
             reporter.finished(result)
             return result
 
+        except SourceChanged:
+            try:
+                await conn.call_ok("POST", "/api/upload/abort", {"upload_id": upload_id}, timeout=3)
+            except (ConnectionError, OSError, asyncio.TimeoutError, RemoteError):
+                pass
+            raise
         except FingerprintMismatch:
             raise
         except (ConnectionError, OSError, asyncio.TimeoutError, RemoteError) as exc:
@@ -2145,6 +2180,10 @@ class Receiver:
         self._server: asyncio.AbstractServer | None = None
         self._discovery = DiscoveryResponder(self._advertise)
         self._active: dict[str, dict[str, Any]] = {}
+        self._writers = set()
+        self._receipts = {}
+        # 同一断点的重连必须等上一轮写盘或校验结束。
+        self._upload_locks = [asyncio.Lock() for _ in range(64)]
 
     def _emit(self, event: dict[str, Any]) -> None:
         # 界面或历史记录故障不能把已完成的传输变成网络错误。
@@ -2264,6 +2303,7 @@ class Receiver:
 
     async def stop(self) -> None:
         """让 serve_forever 退出（GUI 的「停止接收」按钮用）。"""
+        self.close()
         if self._server is not None:
             self._server.close()
             try:
@@ -2275,6 +2315,12 @@ class Receiver:
             self.identity._listen_port = 0
 
     def close(self) -> None:
+        self.store.stopped.set()
+        for writer in tuple(self._writers):
+            try:
+                writer.close()
+            except (RuntimeError, OSError):
+                pass
         # 事件循环可能已经关闭（KeyboardInterrupt 之后），这里必须容错
         try:
             if self._server is not None:
@@ -2291,8 +2337,9 @@ class Receiver:
         peer = writer.get_extra_info("peername") or ("?", 0)
         addr = f"{peer[0]}:{peer[1]}"
         set_nodelay(writer)
+        self._writers.add(writer)
         try:
-            while True:
+            while not self.store.stopped.is_set():
                 try:
                     request = await asyncio.wait_for(
                         read_request(reader), timeout=CHUNK_TIMEOUT
@@ -2310,7 +2357,7 @@ class Receiver:
                     )
                     break
 
-                if request is None:
+                if request is None or self.store.stopped.is_set():
                     break
 
                 started = time.perf_counter()
@@ -2335,6 +2382,7 @@ class Receiver:
         except (ConnectionError, OSError):
             pass
         finally:
+            self._writers.discard(writer)
             for upload_id, info in list(self._active.items()):
                 if info.get("addr") == addr:
                     self._active.pop(upload_id, None)
@@ -2400,14 +2448,27 @@ class Receiver:
                         "state": "done", "done": 0, "addr": addr, **result})
             return 200, result
 
-        if path == "/api/upload/init" and req.method == "POST":
-            return 200, await self._upload_init(req, addr)
-        if path == "/api/upload/chunk" and req.method == "POST":
-            return 200, await self._upload_chunk(req)
-        if path == "/api/upload/finish" and req.method == "POST":
-            return 200, await self._upload_finish(req, addr)
-        if path == "/api/upload/abort" and req.method == "POST":
-            return 200, await self._upload_abort(req)
+        if req.method == "POST" and path.startswith("/api/upload/"):
+            if path == "/api/upload/init":
+                data = req.json()
+                uid = self.store.make_upload_id(
+                    req.header("x-kc-device"), safe_relative_name(data.get("name") or ""),
+                    int(data.get("size") or 0), int(data.get("mtime_ns") or 0))
+            elif path == "/api/upload/chunk":
+                uid = req.query.get("upload_id", "")
+            else:
+                uid = str(req.json().get("upload_id") or "")
+            async with self._upload_locks[hash(uid) % len(self._upload_locks)]:
+                if self.store.stopped.is_set():
+                    raise HttpError(503, "receiver_stopped")
+                if path == "/api/upload/init":
+                    return 200, await self._upload_init(req, addr, uid)
+                if path == "/api/upload/chunk":
+                    return 200, await self._upload_chunk(req)
+                if path == "/api/upload/finish":
+                    return 200, await self._upload_finish(req, addr)
+                if path == "/api/upload/abort":
+                    return 200, await self._upload_abort(req)
         if path == "/api/devices" and req.method == "GET":
             return 200, {
                 "ok": True,
@@ -2466,17 +2527,24 @@ class Receiver:
 
     # ------------------------------------------------------------ 上传
 
-    async def _upload_init(self, req: Request, addr: str) -> dict[str, Any]:
+    async def _upload_init(self, req: Request, addr: str, uid: str) -> dict[str, Any]:
         data = req.json()
         name = str(data.get("name") or "")
         size = int(data.get("size") or 0)
         mtime_ns = int(data.get("mtime_ns") or 0)
         device_id = req.header("x-kc-device")
 
+        # 一次用户发送对应一个随机编号。断线重试复用，新发送重新生成。
+        request_id = data.get("transfer_id")
+        receipt = (uid, request_id) if isinstance(request_id, str) and request_id else None
+        if receipt in self._receipts:
+            return {"ok": True, "completed": self._receipts[receipt]}
+
         session = await asyncio.to_thread(
             self.store.init, device_id, name, size, mtime_ns
         )
         self._active[session.upload_id] = {
+            "receipt": receipt,
             "name": session.name,
             "size": size,
             "started": time.perf_counter(),
@@ -2536,7 +2604,13 @@ class Receiver:
         self._emit({"type": "recv_file", "id": upload_id, "name": result["name"],
                     "size": size, "done": size, "state": "done", "verified": bool(sha256),
                     "addr": addr, "path": result["path"]})
-        return {**result, "elapsed": round(elapsed, 3), "verified": bool(sha256)}
+        result = {**result, "elapsed": round(elapsed, 3), "verified": bool(sha256)}
+        receipt = (info or {}).get("receipt")
+        if receipt:
+            self._receipts[receipt] = result
+            if len(self._receipts) > 2048:
+                self._receipts.pop(next(iter(self._receipts)))
+        return result
 
     async def _upload_abort(self, req: Request) -> dict[str, Any]:
         data = req.json()
@@ -2617,16 +2691,23 @@ def scan_paths(paths: Iterable[str | Path], recursive: bool = True) -> list[Path
             raise FileNotFoundError(f"找不到文件或目录：{raw}")
     return out
 
-def scan_manifest(paths: Iterable[str | Path]) -> list[dict[str, Any]]:
+def scan_manifest(paths: Iterable[str | Path], recursive: bool = True) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     seen: set[Path] = set()
-    for raw in paths:
-        source = Path(raw).expanduser().absolute()
+    sources = [Path(raw).expanduser().absolute() for raw in paths]
+    roots = {p for p in sources if p.is_dir() and not p.is_symlink() and p.name != ".kuaichuan.parts"}
+    directories = {}
+    for source in sources:
         if not source.exists():
-            raise FileNotFoundError(f"找不到文件或目录：{raw}")
+            raise FileNotFoundError(f"找不到文件或目录：{source}")
         if source.is_symlink() or source.name == ".kuaichuan.parts":
             continue
-        children = [source, *sorted(source.rglob("*"))] if source.is_dir() else [source]
+        if recursive and any(parent in roots for parent in source.parents):
+            continue
+        children = [source]
+        if source.is_dir():
+            children.extend(sorted(source.rglob("*") if recursive else
+                                   (p for p in source.iterdir() if p.is_file())))
         for child in children:
             if ".kuaichuan.parts" in child.relative_to(source).parts:
                 continue
@@ -2638,7 +2719,12 @@ def scan_manifest(paths: Iterable[str | Path]) -> list[dict[str, Any]]:
                 continue
             seen.add(resolved)
             remote = (Path(source.name) / child.relative_to(source)).as_posix() if source.is_dir() else source.name
-            entries.append({"path": str(child), "name": safe_relative_name(remote),
+            name = safe_relative_name(remote)
+            if child.is_dir():
+                if name in directories:
+                    raise ValueError(f"文件夹名称冲突，请分开发送：{directories[name]} 和 {child}")
+                directories[name] = child
+            entries.append({"path": str(child), "name": name,
                             "dir": child.is_dir(), "size": 0 if child.is_dir() else child.stat().st_size})
     return entries
 
@@ -2728,7 +2814,8 @@ async def send_files(
                         await conn.close()
                 else:
                     await upload_file(connector, job.path, remote_name=job.name,
-                                      verify=verify, reporter=reporter)
+                                      verify=verify, reporter=reporter,
+                                      transfer_id=entries[index].get("transfer_id"))
                 job.status = "done"
                 ui.finish(job.key, True, "完成")
             except asyncio.CancelledError:
@@ -2749,6 +2836,10 @@ async def send_files(
                     job.error = "校验和不一致（文件可能在传输中被修改）"
                 else:
                     job.error = str(exc)
+                ui.finish(job.key, False, job.error)
+            except SourceChanged as exc:
+                job.status = "failed"
+                job.error = str(exc)
                 ui.finish(job.key, False, job.error)
             except NotAuthorized as exc:
                 aborted.set()
@@ -4201,8 +4292,9 @@ def cmd_discover(args) -> int:
 def cmd_send(args) -> int:
     identity = Identity(args.home)
     try:
-        paths = scan_paths(args.files, recursive=not args.no_recursive)
-    except FileNotFoundError as exc:
+        manifest = scan_manifest(args.files, recursive=not args.no_recursive)
+        paths = [Path(entry["path"]) for entry in manifest]
+    except (OSError, ValueError, HttpError) as exc:
         print(f"错误：{exc}")
         return 2
 
@@ -4210,8 +4302,8 @@ def cmd_send(args) -> int:
         print("没有可发送的文件（目录为空，或只包含系统垃圾文件）。")
         return 2
 
-    total = sum(p.stat().st_size for p in paths)
-    print(f"待发送 {len(paths)} 个文件，共 {human_size(total)}")
+    total = sum(entry["size"] for entry in manifest)
+    print(f"待发送 {len(paths)} 项，共 {human_size(total)}")
 
     code_provider = None
     if args.code:
@@ -4238,6 +4330,7 @@ def cmd_send(args) -> int:
                 identity,
                 paths,
                 jobs=args.jobs,
+                manifest=manifest,
                 verify=not args.no_verify,
                 ui=ui,
                 code_provider=code_provider,

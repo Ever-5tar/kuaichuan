@@ -213,6 +213,7 @@ class Bridge:
             pass
         self.recv_dir = self.preferences["recvDir"]
         self.send_ui = None
+        self._retries = {}
         self.batch_seq = 0
         self.code_future = None
         self._codes_lock = threading.RLock()
@@ -373,6 +374,9 @@ class Bridge:
         ui = JsonUI(self.hub, batch_id)
         ui.peer_name = target.get("name") or target["addr"]
         ui.entries = entries
+        for entry in entries:
+            if not entry.get("dir"):
+                entry.setdefault("transfer_id", uuid.uuid4().hex)
         ui.paths = [str(Path(p).expanduser().absolute()) for p in paths]
         for entry in entries:
             ui.add(entry["path"], entry["name"], entry["size"])
@@ -446,6 +450,11 @@ class Bridge:
                  "count": len(final["rows"]), "doneCount": len(complete),
                  "failed": [row["name"] for row in pending], "error": error,
                  "retryCount": len(pending)}
+        if pending:
+            pending_ids = {row["id"] for row in pending}
+            self._retries[batch_id] = (ui.target, [item for item in ui.entries if item["path"] in pending_ids])
+            if len(self._retries) > 200:
+                self._retries.pop(next(iter(self._retries)))
         self.hub.publish(final)
         self._active_send = None
         self.hub.publish(event)
@@ -469,12 +478,13 @@ class Bridge:
         self.send_loop.call_soon_threadsafe(cancel)
         return {"ok": True}
 
-    def retry_send(self, batch):
-        ui = self.send_ui
-        if ui is None or not ui.settled.is_set() or batch != ui.batch_id:
-            raise ValueError("没有可重试的任务")
-        completed = {row["id"] for row in ui.snapshot()["rows"] if row["status"] == "done"}
-        pending = [entry for entry in ui.entries if entry["path"] not in completed]
+    def retry_send(self, batch, paths=None):
+        saved = self._retries.get(batch)
+        if not saved:
+            raise ValueError("没有可重试的任务，请重新添加文件")
+        target, entries = saved
+        selected = set(paths) if paths is not None else None
+        pending = [entry for entry in entries if selected is None or entry["path"] in selected]
         if not pending:
             raise ValueError("所有项目都已完成")
         pending = [dict(entry) for entry in pending]
@@ -485,7 +495,9 @@ class Bridge:
             if source.is_dir() != bool(entry.get("dir")):
                 raise ValueError("源文件类型已改变，请重新添加：" + entry["path"])
             entry["size"] = 0 if entry.get("dir") else source.stat().st_size
-        return self.start_send([entry["path"] for entry in pending], ui.target, pending, retry=True)
+        new_batch = self.start_send([entry["path"] for entry in pending], target, pending, retry=True)
+        self._retries.pop(batch, None)
+        return new_batch
 
     def reveal(self, raw):
         path = Path(raw).expanduser().resolve()
@@ -1049,7 +1061,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/send/cancel":
                 self._json(self.bridge.cancel_send(data.get("batch")))
             elif path == "/api/send/retry":
-                self._json({"batch": self.bridge.retry_send(data.get("batch"))})
+                self._json({"batch": self.bridge.retry_send(data.get("batch"), data.get("paths"))})
             elif path == "/api/reveal":
                 self._json(self.bridge.reveal(data.get("path") or ""))
             elif path == "/api/pair-code":

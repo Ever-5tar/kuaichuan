@@ -97,7 +97,7 @@
     clearMessages(peerId, address) { return this.post('/api/message/clear', { peerId, address }); },
     background(enabled) { return this.post('/api/background', { enabled }); },
     cancel(batch) { return this.post('/api/send/cancel', { batch }); },
-    retry(batch) { return this.post('/api/send/retry', { batch }); },
+    retry(batch, paths) { return this.post('/api/send/retry', { batch, paths }); },
     reveal(path) { return this.post('/api/reveal', { path }); },
 
     recvStart(dir) {

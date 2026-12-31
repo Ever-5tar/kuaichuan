@@ -42,7 +42,6 @@
     sending: false,
     cancelToken: 0,
     batch: null,
-    lastBatch: null,
     cancelling: false,
     messages: [],
     chatPosting: false,
@@ -216,7 +215,6 @@
     const btn = event.target.closest('[data-remove]');
     if (!btn || state.sending) return;
     const id = btn.dataset.remove;
-    state.lastBatch = null;
     state.files = state.files.filter((f) => f.id !== id);
     renderQueue();
     updateAction();
@@ -310,10 +308,18 @@
     return state.files.filter((file) => file.status === 'queued');
   }
 
+  function retryGroup() {
+    const failed = state.files.filter((file) => file.batch && ['error', 'cancelled'].includes(file.status));
+    const batch = failed[0]?.batch;
+    return { batch, paths: failed.filter((file) => file.batch === batch).map((file) => file.path) };
+  }
+
   function updateAction() {
     const pending = queuedFiles();
     const count = pending.length;
-    $('#retry-btn').hidden = !LIVE || state.sending || !state.lastBatch || !state.files.some((f) => ['error', 'cancelled'].includes(f.status));
+    const retry = retryGroup();
+    $('#retry-btn').hidden = !LIVE || state.sending || !retry.batch;
+    $('#retry-btn').textContent = "重试原批次 (" + retry.paths.length + ")";
     const total = pending.reduce((sum, f) => sum + f.size, 0);
 
     if (state.sending) {
@@ -354,7 +360,6 @@
       toast('传输中，稍后再添加', 'error');
       return;
     }
-    state.lastBatch = null;
     let added = 0;
     entries.forEach((entry) => {
       // 真实模式下用绝对路径当主键，与服务端进度事件的 key 对齐
@@ -832,7 +837,6 @@
     if (action === 'pick-folder') pickFiles('folder');
     if (action === 'paste') pasteFiles();
     if (action === 'clear') {
-      state.lastBatch = null;
       if (state.sending) return;
       state.files = [];
       renderQueue();
@@ -945,6 +949,7 @@
         renderQueue();
       }
       file.size = row.size || file.size;
+      file.batch = event.batch;
       file.status = row.status;
       file.dir = Boolean(row.dir);
       file.detail = row.detail;
@@ -1041,7 +1046,7 @@
       if (seed.send) {
         state.sending = true; state.batch = seed.send.batch; applyProgress(seed.send);
       } else if (state.sending && seed.lastSend) {
-        state.sending = false; state.batch = null; state.lastBatch = seed.lastBatch;
+        state.sending = false; state.batch = null;
         applyProgress({ ...seed.lastSend, final: true });
       }
       paintRecv(); renderDevices(); renderHistory(); updateAction();
@@ -1060,7 +1065,6 @@
       if (state.batch && event.batch !== state.batch) return;
       state.sending = false;
       state.cancelling = false;
-      state.lastBatch = event.batch;
       state.batch = null;
       if (state.codeRequest?.kind !== 'chat') $('#code-modal').hidden = true;
       updateAction();
@@ -1150,7 +1154,6 @@
       document.querySelectorAll('[data-live-hide]').forEach((el) => { el.hidden = true; });
 
       bindLive();
-      state.lastBatch = seed.lastBatch;
       if (seed.lastSend && !seed.send) applyProgress({ ...seed.lastSend, final: true });
       if (seed.send) {
         state.sending = true;
@@ -1349,12 +1352,13 @@
   try { if (localStorage.getItem('kc-theme') === 'light') initialTheme = 'light'; } catch { /* 使用默认主题 */ }
   applyTheme(initialTheme);
   $('#retry-btn').addEventListener('click', async () => {
-    if (state.sending || !state.lastBatch) return;
+    const retry = retryGroup();
+    if (state.sending || !retry.batch) return;
     state.sending = true;
     state.batch = null;
     updateAction();
     try {
-      const result = await KC.retry(state.lastBatch);
+      const result = await KC.retry(retry.batch, retry.paths);
       if (state.sending) state.batch = result.batch;
     } catch (err) { state.sending = false; updateAction(); toast(`无法重试：${err.message}`, 'error'); }
   });

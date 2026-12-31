@@ -27,16 +27,16 @@ final class Backend {
         let script = root.appendingPathComponent("kuaichuan-server.py")
         let web = root.appendingPathComponent("kuaichuan-web")
 
-        let candidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-        guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        guard let python = Bundle.main.resourceURL?.appendingPathComponent("runtime/bin/python3.12"),
+              FileManager.default.isExecutableFile(atPath: python.path) else {
             throw NSError(domain: "kc", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "找不到可用的 python3"])
+                          userInfo: [NSLocalizedDescriptionKey: "应用内置 Python 不完整，请重新安装快传。"])
         }
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: python)
+        proc.executableURL = python
         // 应用包内资源由签名保护，禁止 Python 在其中生成字节码缓存。
-        proc.arguments = ["-B", script.path, "--port", "0", "--web", web.path, "--background"]
+        proc.arguments = ["-I", "-B", script.path, "--port", "0", "--web", web.path, "--background"]
         let pipe = Pipe()
         proc.standardOutput = pipe
         let log = home.appendingPathComponent("Library/Logs/快传-backend.log")

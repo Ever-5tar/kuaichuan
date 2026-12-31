@@ -25,15 +25,6 @@ def load_loopback_server():
     server = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = server
     spec.loader.exec_module(server)
-    load_engine = server.load_engine
-
-    def load_loopback_engine(path):
-        engine = load_engine(path)
-        # The integration tests use loopback even when the runner's hostname has no DNS entry.
-        engine.local_ip = lambda: "127.0.0.1"
-        return engine
-
-    server.load_engine = load_loopback_engine
     return server
 
 

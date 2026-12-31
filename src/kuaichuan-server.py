@@ -664,7 +664,9 @@ class Bridge:
 
     # ------------------------------------------------------------ 接收
 
-    async def _recv_start(self, dest):
+    RECV_START_TIMEOUT = 20
+
+    async def _recv_start(self, dest, expired, guard):
         engine = self.engine
         dest_path = Path(dest)
         # 47564 可能被旧版 CLI 或上一次没清理干净的实例占着，退回随机端口也要能启动
@@ -686,10 +688,18 @@ class Bridge:
                 except Exception:
                     pass
                 continue
-            receiver._notice = lambda msg: self._recv_log(msg)
-            self.receiver = receiver
-            self._serve_task = asyncio.ensure_future(receiver.serve_forever())
-            return receiver
+            except BaseException:
+                receiver.close()
+                raise
+            # 启动可能在超时之后才从同步系统调用返回。
+            with guard:
+                if expired.is_set():
+                    receiver.close()
+                    raise asyncio.CancelledError()
+                receiver._notice = lambda msg: self._recv_log(msg)
+                self.receiver = receiver
+                self._serve_task = asyncio.ensure_future(receiver.serve_forever())
+                return receiver
 
         raise last_error or OSError("无法启动接收端")
 
@@ -713,8 +723,20 @@ class Bridge:
         if self.receiver is not None:
             return self.recv_state()
         dest = str(Path(dest).expanduser())
-        future = asyncio.run_coroutine_threadsafe(self._recv_start(dest), self.recv_loop)
-        receiver = future.result(timeout=20)
+        expired = threading.Event()
+        guard = threading.Lock()
+        future = asyncio.run_coroutine_threadsafe(
+            self._recv_start(dest, expired, guard), self.recv_loop)
+        try:
+            receiver = future.result(timeout=self.RECV_START_TIMEOUT)
+        except concurrent.futures.TimeoutError:
+            with guard:
+                # 接收端可能刚刚启动，结果尚未送到 HTTP 线程。
+                receiver = self.receiver
+                if receiver is None:
+                    expired.set()
+                    future.cancel()
+                    raise
         self.set_preferences({"recvDir": str(receiver.dest_dir.resolve())})
         self.hub.publish({"type": "recv_state", **self.recv_state()})
         return {

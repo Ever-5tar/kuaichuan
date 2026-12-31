@@ -147,7 +147,7 @@ from typing import Any
 # ---------------------------------------------------------------- 基础常量
 
 APP_NAME = "kuaichuan"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.1"
 PROTO_VERSION = 1
 
 #: 发现报文里的魔法字，用于过滤无关的 UDP 流量
@@ -1975,6 +1975,7 @@ import secrets
 import socket
 import ssl
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -1982,28 +1983,53 @@ from typing import Any, Callable
 
 LogFn = Callable[[str], None]
 
-def local_ip() -> str:
-    """取局域网内可达的本机地址。
+# 系统解析器没有可靠的跨平台取消机制。只允许一个后台查询，
+# 调用方不等待；过期的结果不覆盖当前出口地址。
+_ip_lock = threading.Lock()
+_ip_pending = False
+_ip_candidates: list[str] = []
+_ip_expires = 0.0
+_IP_LOOKUP_BUDGET = 2.0
+_IP_CACHE_TTL = 30.0
 
-    不能只用 UDP 出口地址：装了 Docker、虚拟机或 VPN 时，默认路由可能落在
-    172.17.x 这类主机内部网段，把这个地址播报给对方，同一 Wi-Fi 下的设备
-    根本连不上。这里枚举本机地址后优先挑 RFC1918 里最像"同一个 Wi-Fi"的那个。
-    """
-    candidates: list[str] = []
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            candidates.append(info[4][0])
-    except OSError:
-        pass
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def _refresh_addresses() -> None:
+    global _ip_pending, _ip_candidates, _ip_expires
+    started = time.monotonic()
+    addresses = []
     try:
-        sock.connect(("8.8.8.8", 80))
-        candidates.append(sock.getsockname()[0])
+        addresses = [item[4][0] for item in socket.getaddrinfo(
+            socket.gethostname(), None, socket.AF_INET)]
     except OSError:
         pass
     finally:
-        sock.close()
+        with _ip_lock:
+            now = time.monotonic()
+            _ip_candidates = addresses if now - started <= _IP_LOOKUP_BUDGET else []
+            _ip_expires = now + (_IP_CACHE_TTL if _ip_candidates else 5.0)
+            _ip_pending = False
+
+
+def local_ip() -> str:
+    """优先显示局域网地址。查询期间直接使用数字 IP 的路由结果。"""
+    global _ip_pending
+    with _ip_lock:
+        fresh = time.monotonic() < _ip_expires
+        candidates = list(_ip_candidates) if fresh else []
+        if not fresh and not _ip_pending:
+            _ip_pending = True
+            try:
+                threading.Thread(target=_refresh_addresses, daemon=True,
+                                 name="kc-address").start()
+            except RuntimeError:
+                _ip_pending = False
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            candidates.append(sock.getsockname()[0])
+    except OSError:
+        pass
 
     best, best_score = "", -1
     for addr in candidates:
